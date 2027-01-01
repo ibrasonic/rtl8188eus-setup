@@ -5,7 +5,7 @@ set -Eeuo pipefail
 trap 'printf "Setup failed at line %s.\n" "$LINENO" >&2' ERR
 
 if (( EUID != 0 )); then
-	exec sudo -- "$0" "$@"
+	exec sudo -- bash "$(readlink -f "$0")" "$@"
 fi
 
 if [[ ! -r /etc/os-release ]]; then
@@ -32,6 +32,19 @@ DEBIAN_FRONTEND=noninteractive apt install -y \
 	linux-image-amd64 \
 	realtek-rtl8188eus-dkms
 
+target_kernel=$(basename "$(readlink -f /vmlinuz)")
+target_kernel=${target_kernel#vmlinuz-}
+if [[ -z "$target_kernel" || ! -d "/lib/modules/$target_kernel" ]]; then
+	printf 'Could not identify the newly installed kernel.\n' >&2
+	exit 1
+fi
+
+if ! modinfo -k "$target_kernel" 8188eu >/dev/null; then
+	printf 'The 8188eu driver was not built for kernel %s.\n' "$target_kernel" >&2
+	printf 'Review "dkms status" and the DKMS build log before rebooting.\n' >&2
+	exit 1
+fi
+
 modules_file=/etc/initramfs-tools/modules
 for module in mptbase mptscsih mptspi sd_mod; do
 	if ! grep -qxF "$module" "$modules_file"; then
@@ -41,21 +54,8 @@ done
 
 printf '%s\n' 'blacklist rtl8xxxu' > /etc/modprobe.d/rtl8xxxu-blacklist.conf
 
-target_kernel=$(basename "$(readlink -f /vmlinuz)")
-target_kernel=${target_kernel#vmlinuz-}
-if [[ -z "$target_kernel" || ! -d "/lib/modules/$target_kernel" ]]; then
-	printf 'Could not identify the newly installed kernel.\n' >&2
-	exit 1
-fi
-
 printf 'Building boot images for installed kernels...\n'
 update-initramfs -u -k all
-
-if ! modinfo -k "$target_kernel" 8188eu >/dev/null; then
-	printf 'The 8188eu driver was not built for kernel %s.\n' "$target_kernel" >&2
-	printf 'Review "dkms status" and the DKMS build log before rebooting.\n' >&2
-	exit 1
-fi
 
 initrd="/boot/initrd.img-$target_kernel"
 if [[ ! -r "$initrd" ]]; then
