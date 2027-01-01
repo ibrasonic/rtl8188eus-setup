@@ -16,6 +16,33 @@ progress() {
 	printf '\n[%3d%%] %s\n' "$1" "$2"
 }
 
+# Kali's mirror redirector can occasionally select a temporarily unavailable
+# mirror. Retry the complete apt operation so a later request can use another
+# mirror, and prefer IPv4 after the first failure when IPv6 has no route.
+apt_with_retries() {
+	local attempt
+	local -a options
+
+	for attempt in 1 2 3; do
+		options=(-o Acquire::Retries=2)
+		if (( attempt > 1 )); then
+			options+=(-o Acquire::ForceIPv4=true)
+		fi
+
+		if DEBIAN_FRONTEND=noninteractive apt-get "${options[@]}" "$@"; then
+			return 0
+		fi
+
+		if (( attempt < 3 )); then
+			printf 'Package operation failed; retrying in 5 seconds (attempt %d of 3).\n' "$((attempt + 1))" >&2
+			sleep 5
+		fi
+	done
+
+	printf 'Package operation failed after 3 attempts. Check the network or Kali mirror status.\n' >&2
+	return 1
+}
+
 # The package names and initramfs layout below are specific to Kali Linux.
 if [[ ! -r /etc/os-release ]]; then
 	printf 'Cannot identify this Linux distribution.\n' >&2
@@ -59,10 +86,10 @@ progress 10 'Kali and the RTL8188EUS adapter were detected.'
 # headers. DKMS uses the headers and compiler to build 8188eu for that kernel.
 # The remaining tools rebuild boot images and verify the active Wi-Fi driver.
 progress 15 'Refreshing Kali package information.'
-apt update
+apt_with_retries update
 
 progress 25 'Installing the kernel, headers, tools, and RTL8188EUS driver.'
-DEBIAN_FRONTEND=noninteractive apt install -y \
+apt_with_retries install -y \
 	build-essential \
 	dkms \
 	ethtool \
