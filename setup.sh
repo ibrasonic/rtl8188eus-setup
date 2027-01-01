@@ -4,10 +4,6 @@ set -Eeuo pipefail
 
 trap 'printf "Setup failed at line %s.\n" "$LINENO" >&2' ERR
 
-if (( EUID != 0 )); then
-	exec sudo -- bash "$(readlink -f "$0")" "$@"
-fi
-
 if [[ ! -r /etc/os-release ]]; then
 	printf 'Cannot identify this Linux distribution.\n' >&2
 	exit 1
@@ -18,6 +14,26 @@ source /etc/os-release
 if [[ "${ID:-}" != "kali" ]]; then
 	printf 'This script supports Kali Linux only; detected: %s.\n' "${PRETTY_NAME:-unknown}" >&2
 	exit 1
+fi
+
+adapter_found=false
+for device_path in /sys/bus/usb/devices/*; do
+	if [[ -r "$device_path/idVendor" && -r "$device_path/idProduct" ]] &&
+		[[ "$(< "$device_path/idVendor")" == "2357" ]] &&
+		[[ "$(< "$device_path/idProduct")" == "010c" ]]; then
+		adapter_found=true
+		break
+	fi
+done
+
+if [[ "$adapter_found" != true ]]; then
+	printf 'TP-Link TL-WN722N v2/v3 (USB ID 2357:010c) was not detected.\n' >&2
+	printf 'Connect the adapter to the Kali guest in VMware, then run this script again.\n' >&2
+	exit 1
+fi
+
+if (( EUID != 0 )); then
+	exec sudo -- bash "$(readlink -f "$0")" "$@"
 fi
 
 printf 'Installing the current Kali kernel, headers, and RTL8188EUS driver...\n'
