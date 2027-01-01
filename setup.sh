@@ -7,8 +7,75 @@
 # script cannot continue to a misleading success message after an error.
 set -Eeuo pipefail
 
-# Report the script line that was active when an unexpected command failed.
-trap 'printf "Setup failed at line %s.\n" "$LINENO" >&2' ERR
+backup_dir=
+blacklist_existed=false
+configuration_changed=false
+apt_log_file=
+setup_complete=false
+modules_file=/etc/initramfs-tools/modules
+blacklist_file=/etc/modprobe.d/rtl8xxxu-blacklist.conf
+
+cleanup_backup() {
+	if [[ -n "$apt_log_file" ]]; then
+		rm -f -- "$apt_log_file"
+	fi
+	if [[ -n "$backup_dir" && -d "$backup_dir" ]]; then
+		rm -f -- "$backup_dir/modules" "$backup_dir/blacklist"
+		rmdir -- "$backup_dir"
+	fi
+}
+
+# Restore only files changed by this script. Rebuilding the initramfs afterward
+# makes the restored configuration effective if a later boot-image check fails.
+restore_configuration() {
+	printf 'Restoring the previous driver and initramfs configuration...\n' >&2
+	if ! cp -- "$backup_dir/modules" "$modules_file"; then
+		printf 'Could not restore %s; manual recovery is required.\n' "$modules_file" >&2
+		return
+	fi
+
+	if [[ "$blacklist_existed" == true ]]; then
+		if ! cp -- "$backup_dir/blacklist" "$blacklist_file"; then
+			printf 'Could not restore %s; manual recovery is required.\n' "$blacklist_file" >&2
+			return
+		fi
+	else
+		rm -f -- "$blacklist_file"
+	fi
+
+	if update-initramfs -u -k all; then
+		printf 'Previous configuration restored successfully.\n' >&2
+	else
+		printf 'Configuration files were restored, but initramfs rebuilding failed.\n' >&2
+		printf 'Run "update-initramfs -u -k all" after resolving the reported error.\n' >&2
+	fi
+}
+
+on_exit() {
+	local status=$?
+
+	trap - ERR EXIT INT TERM
+	if (( status != 0 )) && [[ "$configuration_changed" == true && "$setup_complete" != true ]]; then
+		restore_configuration
+	fi
+	cleanup_backup
+	exit "$status"
+}
+
+report_error() {
+	local line=$1
+	local status=$2
+
+	printf 'Setup failed at line %s with exit status %s.\n' "$line" "$status" >&2
+	exit "$status"
+}
+
+# Report unexpected failures, roll back persistent configuration on exit, and
+# translate interruption signals into conventional nonzero exit statuses.
+trap 'status=$?; report_error "$LINENO" "$status"' ERR
+trap on_exit EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 # Print screen-reader-friendly phase progress. Percentages represent completed
 # setup stages rather than elapsed time because apt and DKMS duration varies.
@@ -24,17 +91,30 @@ apt_with_retries() {
 	local -a options
 
 	for attempt in 1 2 3; do
-		options=(-o Acquire::Retries=2)
+		options=(-o Acquire::Retries=2 -o DPkg::Lock::Timeout=120)
 		if (( attempt > 1 )); then
 			options+=(-o Acquire::ForceIPv4=true)
 		fi
 
-		if DEBIAN_FRONTEND=noninteractive apt-get "${options[@]}" "$@"; then
+		apt_log_file=$(mktemp)
+		if DEBIAN_FRONTEND=noninteractive apt-get "${options[@]}" "$@" 2>&1 | tee "$apt_log_file"; then
+			rm -f -- "$apt_log_file"
+			apt_log_file=
 			return 0
 		fi
 
+		if ! grep -qiE 'Failed to fetch|Temporary failure resolving|Network is unreachable|Connection timed out|Could not connect|Cannot initiate the connection|Could not get lock|Unable to acquire the dpkg frontend lock|Hash Sum mismatch|File has unexpected size|404 Not Found' "$apt_log_file"; then
+			printf 'Package operation failed with a non-transient error; automatic repair would be unsafe.\n' >&2
+			rm -f -- "$apt_log_file"
+			apt_log_file=
+			return 1
+		fi
+
+		rm -f -- "$apt_log_file"
+		apt_log_file=
 		if (( attempt < 3 )); then
-			printf 'Package operation failed; retrying in 5 seconds (attempt %d of 3).\n' "$((attempt + 1))" >&2
+			printf 'A temporary network, mirror, or package-lock error occurred.\n' >&2
+			printf 'Retrying in 5 seconds (attempt %d of 3).\n' "$((attempt + 1))" >&2
 			sleep 5
 		fi
 	done
@@ -56,19 +136,22 @@ if [[ "${ID:-}" != "kali" ]]; then
 	exit 1
 fi
 
+adapter_is_connected() {
+	local device_path
+
+	for device_path in /sys/bus/usb/devices/*; do
+		if [[ -r "$device_path/idVendor" && -r "$device_path/idProduct" ]] &&
+			[[ "$(< "$device_path/idVendor")" == "2357" ]] &&
+			[[ "$(< "$device_path/idProduct")" == "010c" ]]; then
+			return 0
+		fi
+	done
+	return 1
+}
+
 # Read the USB identifiers directly from sysfs before changing the system.
 # This confirms that VMware passed the supported adapter to the Kali guest.
-adapter_found=false
-for device_path in /sys/bus/usb/devices/*; do
-	if [[ -r "$device_path/idVendor" && -r "$device_path/idProduct" ]] &&
-		[[ "$(< "$device_path/idVendor")" == "2357" ]] &&
-		[[ "$(< "$device_path/idProduct")" == "010c" ]]; then
-		adapter_found=true
-		break
-	fi
-done
-
-if [[ "$adapter_found" != true ]]; then
+if ! adapter_is_connected; then
 	printf 'TP-Link TL-WN722N v2/v3 (USB ID 2357:010c) was not detected.\n' >&2
 	printf 'Connect the adapter to the Kali guest in VMware, then run this script again.\n' >&2
 	exit 1
@@ -81,6 +164,22 @@ if (( EUID != 0 )); then
 fi
 
 progress 10 'Kali and the RTL8188EUS adapter were detected.'
+
+# Completing an interrupted dpkg configuration is safe and does not remove
+# packages. Other dependency repairs are left to the user because they may
+# propose unrelated package removals.
+if ! dpkg_audit=$(dpkg --audit); then
+	printf 'Could not inspect the package database safely.\n' >&2
+	exit 1
+fi
+if [[ -n "$dpkg_audit" ]]; then
+	printf 'An interrupted package configuration was detected:\n%s\n' "$dpkg_audit" >&2
+	printf 'Completing pending package configuration before continuing...\n' >&2
+	if ! DEBIAN_FRONTEND=noninteractive dpkg --configure -a; then
+		printf 'Pending package configuration could not be completed safely.\n' >&2
+		exit 1
+	fi
+fi
 
 # Refresh Kali's package indexes, then install the current kernel and matching
 # headers. DKMS uses the headers and compiler to build 8188eu for that kernel.
@@ -115,17 +214,43 @@ progress 60 "Target kernel $target_kernel was identified."
 # Confirm that DKMS produced a usable 8188eu module before disabling rtl8xxxu.
 # A package can be registered with DKMS without a successful kernel build.
 if ! modinfo -k "$target_kernel" 8188eu >/dev/null; then
-	printf 'The 8188eu driver was not built for kernel %s.\n' "$target_kernel" >&2
-	printf 'Review "dkms status" and the DKMS build log before rebooting.\n' >&2
-	exit 1
+	printf 'The initial 8188eu build is missing; retrying DKMS for kernel %s.\n' "$target_kernel" >&2
+	if ! dkms autoinstall -k "$target_kernel" || ! depmod "$target_kernel"; then
+		printf 'DKMS could not build 8188eu safely. Review "dkms status" and its build log.\n' >&2
+		exit 1
+	fi
+	if ! modinfo -k "$target_kernel" 8188eu >/dev/null; then
+		printf 'DKMS completed without producing a usable 8188eu module.\n' >&2
+		exit 1
+	fi
 fi
 
 progress 70 'The 8188eu driver build was verified.'
 
+# The adapter may have been disconnected during a long package operation. Stop
+# before changing driver selection if VMware no longer presents it to Kali.
+if ! adapter_is_connected; then
+	printf 'The adapter was disconnected during setup. No driver configuration was changed.\n' >&2
+	exit 1
+fi
+
+# Back up every persistent file this script is about to change. The EXIT trap
+# restores these files and rebuilds initramfs if a later operation fails.
+if [[ ! -f "$modules_file" ]]; then
+	printf 'Expected initramfs configuration file is missing: %s\n' "$modules_file" >&2
+	exit 1
+fi
+backup_dir=$(mktemp -d /tmp/rtl8188eus-setup.XXXXXX)
+cp -- "$modules_file" "$backup_dir/modules"
+if [[ -f "$blacklist_file" ]]; then
+	cp -- "$blacklist_file" "$backup_dir/blacklist"
+	blacklist_existed=true
+fi
+configuration_changed=true
+
 # The official VMware image may expose its root disk through an LSI Fusion-MPT
 # SCSI controller. These modules must be in the early boot image so Linux can
 # discover /dev/sda and mount Kali's root filesystem. Add each only once.
-modules_file=/etc/initramfs-tools/modules
 for module in mptbase mptscsih mptspi sd_mod; do
 	if ! grep -qxF "$module" "$modules_file"; then
 		printf '%s\n' "$module" >> "$modules_file"
@@ -136,7 +261,7 @@ progress 75 'VMware storage modules were configured.'
 
 # Both rtl8xxxu and 8188eu recognize this adapter. Prevent the generic driver
 # from claiming it first because 8188eu exposes the required AP capability.
-printf '%s\n' 'blacklist rtl8xxxu' > /etc/modprobe.d/rtl8xxxu-blacklist.conf
+printf '%s\n' 'blacklist rtl8xxxu' > "$blacklist_file"
 
 progress 80 'The competing rtl8xxxu driver was blacklisted.'
 
@@ -163,6 +288,7 @@ for module in mptbase mptscsih mptspi sd_mod; do
 done
 
 progress 95 'The boot image and VMware storage modules were verified.'
+setup_complete=true
 
 # Do not reboot automatically: the learner may have unsaved work or be using
 # SSH or a screen reader. Print the exact post-reboot verification commands.
